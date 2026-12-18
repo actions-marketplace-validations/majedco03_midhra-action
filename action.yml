@@ -1,0 +1,109 @@
+name: Midhra Duplicate Check
+description: Flags new or changed functions in a pull request that duplicate code already in the repo. Free, local, no API key.
+author: majedco03
+branding:
+  icon: copy
+  color: blue
+
+inputs:
+  threshold:
+    description: Cosine similarity, 0 to 1, at or above which two functions are reported.
+    default: "0.94"
+  max-pairs:
+    description: Most pairs to list in the comment.
+    default: "10"
+  min-lines:
+    description: Skip functions shorter than this many lines.
+    default: "3"
+  paths:
+    description: Only check files matching these globs (comma or newline separated). Empty checks everything.
+    default: ""
+  exclude:
+    description: Skip files matching these globs (comma or newline separated).
+    default: ""
+  include-tests:
+    description: Also check test files.
+    default: "false"
+  comment:
+    description: Post the result as a pull request comment, edited in place on each push.
+    default: "true"
+  fail-on-duplicates:
+    description: Fail the job when duplicates are found.
+    default: "false"
+  model:
+    description: The fastembed model used to embed code.
+    default: jinaai/jina-embeddings-v2-base-code
+  github-token:
+    description: Token used to comment. Needs pull-requests write permission.
+    default: ${{ github.token }}
+
+outputs:
+  duplicates:
+    description: Number of likely duplicate pairs found.
+    value: ${{ steps.check.outputs.duplicates }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check the checkout
+      id: setup
+      shell: bash
+      run: |
+        if ! git -C "$GITHUB_WORKSPACE" rev-parse HEAD >/dev/null 2>&1; then
+          echo "::error::Run actions/checkout before Midhra."
+          exit 1
+        fi
+        echo "python=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')" >> "$GITHUB_OUTPUT"
+
+    - name: Restore the Python environment
+      id: venv
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/midhra-venv
+        key: midhra-venv-${{ runner.os }}-${{ runner.arch }}-py${{ steps.setup.outputs.python }}-${{ github.action_ref }}-1
+
+    - name: Install Midhra's scanner and the embedding runtime
+      if: steps.venv.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        python3 -m venv "$RUNNER_TEMP/midhra-venv"
+        "$RUNNER_TEMP/midhra-venv/bin/pip" install --quiet --disable-pip-version-check -r "$GITHUB_ACTION_PATH/requirements.txt"
+        "$RUNNER_TEMP/midhra-venv/bin/pip" install --quiet --disable-pip-version-check --no-deps midhra==0.1.0
+
+    - name: Restore the embedding model
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/midhra-models
+        key: midhra-model-${{ inputs.model }}
+
+    - name: Restore cached embeddings
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/midhra-embeddings
+        key: midhra-embeddings-${{ inputs.model }}-${{ github.ref }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: |
+          midhra-embeddings-${{ inputs.model }}-${{ github.ref }}-
+          midhra-embeddings-${{ inputs.model }}-refs/heads/${{ github.event.repository.default_branch }}-
+          midhra-embeddings-${{ inputs.model }}-
+
+    - name: Find duplicate functions
+      id: check
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        INPUT_THRESHOLD: ${{ inputs.threshold }}
+        INPUT_MAX_PAIRS: ${{ inputs.max-pairs }}
+        INPUT_MIN_LINES: ${{ inputs.min-lines }}
+        INPUT_PATHS: ${{ inputs.paths }}
+        INPUT_EXCLUDE: ${{ inputs.exclude }}
+        INPUT_INCLUDE_TESTS: ${{ inputs.include-tests }}
+        INPUT_COMMENT: ${{ inputs.comment }}
+        INPUT_FAIL_ON_DUPLICATES: ${{ inputs.fail-on-duplicates }}
+        INPUT_MODEL: ${{ inputs.model }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        MIDHRA_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        MIDHRA_MODEL_CACHE: ${{ runner.temp }}/midhra-models
+        MIDHRA_EMBEDDING_CACHE: ${{ runner.temp }}/midhra-embeddings/embeddings.npz
+        HF_HUB_DISABLE_PROGRESS_BARS: "1"
+      run: |
+        "$RUNNER_TEMP/midhra-venv/bin/python" "$GITHUB_ACTION_PATH/midhra_action.py" --root .
